@@ -59,7 +59,7 @@ strong accent
 
 Сейчас: hidream — architecture, ernie — nature, zimage — landscape, qwen — people
 (+надписи), moss — objects, dalle — story (+надписи), qwen_chat — festival, yandex — north,
-minimax — crowd.
+minimax — crowd, story, people, landscape с `min_figurative: 2` (с 01.12.2026: плоские стилизации с толпой давали «схему»).
 
 ## Память
 
