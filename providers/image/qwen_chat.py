@@ -21,6 +21,26 @@ DOWNLOAD_DELAY = 10
 # Повтора генерации в пайплайне нет — оборванный запрос оставляет день без поста.
 DEFAULT_TIMEOUT = 900
 
+# 01.12.2026 Qwen2API не дождался оригинала и вернул превью 806×450 как готовую картинку
+# (в журнале его browser-channel: «THUMBNAIL — original did not load»), и оно ушло в канал.
+# Обычный ответ — 2752×1536 (16:9). Картинку меньше MIN_LONG_SIDE по длинной стороне
+# заказываем заново (SMALL_IMAGE_RETRIES раз), а не публикуем; ключи конфига —
+# `min_long_side` и `small_image_retries`.
+MIN_LONG_SIDE = 1600
+SMALL_IMAGE_RETRIES = 1
+
+
+def _image_size(data):
+    """(ширина, высота) или None, если байты не открываются как картинка."""
+    from io import BytesIO
+
+    from PIL import Image
+    try:
+        with Image.open(BytesIO(data)) as image:
+            return image.size
+    except Exception:  # noqa: BLE001 — битый файл тоже не годится в пост
+        return None
+
 
 async def _download_with_retries(name, url):
     for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
@@ -58,16 +78,31 @@ class QwenChatProvider(ImageProvider):
         values = self.apply_defaults(params)
         service = QwenChatService(base_url=self.base_url,
                                   timeout=int(self.config.get("timeout", DEFAULT_TIMEOUT)))
-        image_url = await service.generate_image(
-            prompt,
-            aspect_ratio=values.get("aspect_ratio", "16:9"),
-            model=values.get("model", "qwen3.7-plus-image"),
-            temperature=values.get("temperature", 0.7),
-            top_p=values.get("top_p", 0.95),
-        )
-        # Абсолютная ссылка остаётся как есть, относительная (/generated/…) — от хоста API.
-        image_url = str(httpx.URL(self.base_url).join(image_url))
-        return await _download_with_retries(self.name, image_url)
+        min_long_side = int(self.config.get("min_long_side", MIN_LONG_SIDE))
+        attempts = 1 + int(self.config.get("small_image_retries", SMALL_IMAGE_RETRIES))
+        for attempt in range(1, attempts + 1):
+            image_url = await service.generate_image(
+                prompt,
+                aspect_ratio=values.get("aspect_ratio", "16:9"),
+                model=values.get("model", "qwen3.7-plus-image"),
+                temperature=values.get("temperature", 0.7),
+                top_p=values.get("top_p", 0.95),
+            )
+            # Абсолютная ссылка остаётся как есть, относительная (/generated/…) — от хоста API.
+            image_url = str(httpx.URL(self.base_url).join(image_url))
+            data = await _download_with_retries(self.name, image_url)
+            size = _image_size(data)
+            if size and max(size) >= min_long_side:
+                return data
+            got = "%dx%d" % size if size else "не открывается как картинка"
+            if attempt >= attempts:
+                raise RuntimeError(
+                    f"«{self.name}»: Qwen2API вернул картинку {got} (нужно не меньше "
+                    f"{min_long_side} px по длинной стороне) — вероятно, превью вместо оригинала; "
+                    f"попыток: {attempts}")
+            logger.warning("«%s»: Qwen2API вернул картинку %s — меньше %d px, похоже на превью "
+                           "вместо оригинала; генерация заново, попытка %d из %d",
+                           self.name, got, min_long_side, attempt + 1, attempts)
 
     async def health(self):
         from config import QWEN_CHAT_API_KEY
